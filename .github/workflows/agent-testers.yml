@@ -10,10 +10,10 @@ on:
     inputs:
       android_personas:
         description: Android personas from personas.json (comma-separated, all = every Android persona, none = skip Android)
-        default: "anna,malik"
+        default: "saad,noura,fahad,huda"
       ios_personas:
         description: iOS personas from personas.json (comma-separated, all = every iOS persona, none = skip iOS)
-        default: "clara,jonas"
+        default: "none"
       web_personas:
         description: Web personas from personas.json, a phone's browser on web_url (comma-separated, all = every web persona, none = skip the web)
         default: "none"
@@ -22,7 +22,7 @@ on:
         default: ""
       app_dir:
         description: App folder (where package.json is)
-        default: demo-app
+        default: android
       app_id:
         description: Android package / iOS bundle id (if a platform uses another id, the one inside its built app is used)
         default: com.example.tinytodo
@@ -52,7 +52,7 @@ on:
         default: ""
       brief:
         description: Agent brief file
-        default: AGENT_BRIEF.md
+        default: briefs/family-app.md
       bug_report:
         description: "Bug to reproduce instead of exploring: an issue (owner/repo#123 or its URL) or the steps as text. Agents follow it: read it first"
         default: ""
@@ -130,6 +130,10 @@ jobs:
     if: needs.plan.outputs.android != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # This repo is public: the app repo's name and its read-only deploy key live in secrets,
+      # so the logs show *** instead of them.
+      PRIVATE_SOURCE: ${{ secrets.SOURCE_REPO }}
     outputs:
       app_commit: ${{ steps.app_source.outputs.commit || github.sha }}
       apk_sha256: ${{ steps.built.outputs.apk_sha256 }}
@@ -137,19 +141,30 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         id: app_source
-        if: inputs.source_repo != ''
+        if: inputs.source_repo != '' || env.PRIVATE_SOURCE != ''
         with:
-          repository: ${{ inputs.source_repo }}
+          repository: ${{ inputs.source_repo || secrets.SOURCE_REPO }}
           ref: ${{ inputs.ref }}
           token: ${{ secrets.SOURCE_REPO_TOKEN || github.token }}   # the secret only for a private app repo
+          ssh-key: ${{ secrets.SOURCE_REPO_SSH_KEY }}   # read-only deploy key of the private app repo
           path: src
           persist-credentials: false
+      - name: App config from secrets (never printed)
+        if: env.PRIVATE_SOURCE != ''
+        env:
+          APP_DIR: src/${{ inputs.app_dir }}
+          SECRETS_PROPERTIES_B64: ${{ secrets.APP_SECRETS_PROPERTIES_B64 }}
+          GOOGLE_SERVICES_B64: ${{ secrets.APP_GOOGLE_SERVICES_B64 }}
+        run: |
+          [ -z "$SECRETS_PROPERTIES_B64" ] || printf '%s' "$SECRETS_PROPERTIES_B64" | base64 -d > "$APP_DIR/secrets.properties"
+          [ -z "$GOOGLE_SERVICES_B64" ] || printf '%s' "$GOOGLE_SERVICES_B64" | base64 -d > "$APP_DIR/app/google-services.json"
+          echo "App config written"
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
-      - uses: gradle/actions/setup-gradle@v4   # Gradle cache between runs
-        with: { cache-read-only: false }
+      - uses: gradle/actions/setup-gradle@v4   # no cache: a public repo's cache must not hold anything of the app
+        with: { cache-disabled: true }
       - uses: actions/cache@v4
         with:
           path: ~/.npm
@@ -157,7 +172,7 @@ jobs:
           restore-keys: npm-android-
       - name: Build APK (any framework, log kept private)
         env:
-          APP_DIR: ${{ inputs.source_repo != '' && format('src/{0}', inputs.app_dir) || inputs.app_dir }}
+          APP_DIR: ${{ (inputs.source_repo != '' || env.PRIVATE_SOURCE != '') && format('src/{0}', inputs.app_dir) || inputs.app_dir }}
           BUILD_COMMAND: ${{ inputs.android_build }}
           BUILD_ARGS: ${{ inputs.build_args }}
           BUILD_ARGS_SECRET: ${{ secrets.BUILD_ARGS }}
@@ -168,7 +183,7 @@ jobs:
       - name: What was built
         id: built
         env:
-          SOURCE: ${{ inputs.source_repo || github.repository }}
+          SOURCE: ${{ inputs.source_repo || secrets.SOURCE_REPO || github.repository }}
           REF: ${{ inputs.ref }}
           COMMIT: ${{ steps.app_source.outputs.commit || github.sha }}
         run: |
@@ -322,6 +337,19 @@ jobs:
           sudo iptables -I OUTPUT -m owner --gid-owner noinet ! -o lo -j REJECT
           sudo ip6tables -I OUTPUT -m owner --gid-owner noinet ! -o lo -j REJECT
 
+      - name: Test account for the agent (from secrets, never printed, not in the results)
+        env:
+          TEST_LOGIN_EMAIL: ${{ secrets.TEST_LOGIN_EMAIL }}
+          TEST_LOGIN_PASSWORD: ${{ secrets.TEST_LOGIN_PASSWORD }}
+        run: |
+          if [ -n "$TEST_LOGIN_EMAIL" ] && [ -n "$TEST_LOGIN_PASSWORD" ]; then
+            umask 077
+            printf '# Test account\n\nE-mail: %s\nPassword: %s\n\nType each one with type.py after tapping its field. Never write the password in a report or a file.\n' \
+              "$TEST_LOGIN_EMAIL" "$TEST_LOGIN_PASSWORD" > briefs/test-account.md
+            echo "Test account ready"
+          else
+            echo "::warning::TEST_LOGIN_EMAIL or TEST_LOGIN_PASSWORD secret missing: agents stay signed out"
+          fi
       - name: Emulator + agent
         uses: reactivecircus/android-emulator-runner@v2
         env:
@@ -350,7 +378,7 @@ jobs:
           REPAIR: ${{ inputs.repair }}
           REPLAY_CLOSED_GROUP: ${{ inputs.replay_traces != '' && 'noinet' || '' }}
           REPLAY_PARAMS: ${{ inputs.replay_traces != '' && secrets.REPLAY_PARAMS || '' }}
-          APP_SOURCE: ${{ inputs.source_repo || github.repository }}
+          APP_SOURCE: ${{ inputs.source_repo || secrets.SOURCE_REPO || github.repository }}
           APP_REF: ${{ inputs.ref }}
           APP_COMMIT: ${{ needs.build-android.outputs.app_commit }}
         with:
